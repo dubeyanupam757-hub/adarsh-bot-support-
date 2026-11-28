@@ -2,13 +2,15 @@ import { FILES, SCHEMA } from './pages.js';
 let ready = null;
 async function init(env) {
   if (!ready) ready = (async () => {
-    await env.DB.batch(SCHEMA.map(s => env.DB.prepare(s)));
-    for (const c of ['seen', 'edited']) { try { await env.DB.prepare(`ALTER TABLE sp_msgs ADD COLUMN ${c} INTEGER DEFAULT 0`).run(); } catch (e) {} }
+    await env.DB.batch(SCHEMA.concat([TASKS_SQL]).map(s => env.DB.prepare(s)));
+    for (const [c, t] of [['seen', 'INTEGER DEFAULT 0'], ['edited', 'INTEGER DEFAULT 0'], ['rx_u', "TEXT DEFAULT ''"], ['rx_o', "TEXT DEFAULT ''"]]) { try { await env.DB.prepare(`ALTER TABLE sp_msgs ADD COLUMN ${c} ${t}`).run(); } catch (e) {} }
   })().catch(e => { ready = null; throw e; });
   await ready;
 }
 // Help / support mini app for Telegram bots. Cloudflare Worker + D1. Multi-bot: every bot has its own owner and data.
 const enc = new TextEncoder();
+const escH = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+const TASKS_SQL = 'CREATE TABLE IF NOT EXISTS sp_tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT, name TEXT, amount REAL, link TEXT, ts INTEGER)';
 const J = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { 'content-type': 'application/json' } });
 const hex = b => [...b].map(x => x.toString(16).padStart(2, '0')).join('');
 async function hmac(key, data) {
@@ -104,7 +106,7 @@ async function api(req, env, ctx, url) {
   const { bot, uid } = a, DB = env.DB, m = req.method;
   const seg = url.pathname.split('/').slice(2);
   const body = m === 'POST' ? await req.json().catch(() => ({})) : {};
-  const msgsOf = async (u) => (await DB.prepare('SELECT id,from_owner,text,img,ts,read_owner,seen,edited FROM sp_msgs WHERE bot_id=? AND user_id=? ORDER BY id').bind(bot.id, u).all()).results;
+  const msgsOf = async (u) => (await DB.prepare('SELECT id,from_owner,text,img,ts,read_owner,seen,edited,rx_u,rx_o FROM sp_msgs WHERE bot_id=? AND user_id=? ORDER BY id').bind(bot.id, u).all()).results;
 
   // Save one message (text and/or screenshot) into a conversation.
   async function save(convUid, fromOwner) {
@@ -116,7 +118,9 @@ async function api(req, env, ctx, url) {
     }
     if (!text && !imgId) return J({ error: 'Empty message' }, 400);
     await DB.prepare('INSERT INTO sp_msgs(bot_id,user_id,from_owner,text,img,ts,read_owner) VALUES(?,?,?,?,?,?,?)').bind(bot.id, convUid, fromOwner, text, imgId, Date.now(), fromOwner).run();
-    ctx.waitUntil(tg(bot.token, 'sendMessage', { chat_id: fromOwner ? convUid : bot.owner_id, text: '<b>New Msg Received Check Now</b>', parse_mode: 'HTML' }));
+    ctx.waitUntil(tg(bot.token, 'sendMessage', fromOwner
+      ? { chat_id: convUid, text: '<b>New Messages Received From Owner Check Now ✓</b>', parse_mode: 'HTML' }
+      : { chat_id: bot.owner_id, text: `<b>New Messages Received From <a href="tg://user?id=${uid}">${escH(a.name)}</a> Check Now ✓</b>`, parse_mode: 'HTML' }));
     return J({ ok: true });
   }
 
@@ -137,9 +141,18 @@ async function api(req, env, ctx, url) {
     return J({ data: r.data, url: `${url.origin}/dl/${seg[1]}/${await imgSig(env, seg[1])}` });
   }
 
+  if (seg[0] === 'tasks' && m === 'GET') return J({ tasks: (await DB.prepare('SELECT id,name,amount,link FROM sp_tasks WHERE bot_id=? ORDER BY id DESC').bind(bot.id).all()).results });
+
   if (seg[0] === 'msg' && m === 'POST') {
     const row = await DB.prepare('SELECT * FROM sp_msgs WHERE id=? AND bot_id=?').bind(seg[1], bot.id).first();
     if (!row) return J({ error: 'Message not found.' }, 404);
+    if (seg[2] === 'react') {
+      if (!a.owner && (row.user_id !== uid || a.banned)) return J({ error: 'Not allowed.' }, 403);
+      const e = String(body.emoji || ''), col = a.owner ? 'rx_o' : 'rx_u';
+      if (!['👍', '❤️', '😂', '😮', '😢', '🙏'].includes(e)) return J({ error: 'Invalid reaction.' }, 400);
+      await DB.prepare(`UPDATE sp_msgs SET ${col}=? WHERE id=?`).bind(row[col] === e ? '' : e, row.id).run();
+      return J({ ok: true });
+    }
     if (seg[2] === 'edit') {
       const t = String(body.text || '').trim().slice(0, 2000);
       if (!t && !row.img) return J({ error: 'Message cannot be empty.' }, 400);
@@ -158,6 +171,19 @@ async function api(req, env, ctx, url) {
 
   if (!a.owner) return J({ error: 'Owner only' }, 403);
 
+  if (seg[0] === 'tasks' && m === 'POST' && !seg[1]) {
+    const name = String(body.name || '').trim().slice(0, 60), amount = Math.round(Number(body.amount) * 100) / 100, link = String(body.link || '').trim();
+    if (!name) return J({ error: 'Enter the task name.' }, 400);
+    if (!(amount > 0 && amount <= 10000000)) return J({ error: 'Enter a valid reward amount.' }, 400);
+    if (!/^https:\/\/\S+$/.test(link) || link.length > 500) return J({ error: 'Link must start with https://' }, 400);
+    await DB.prepare('INSERT INTO sp_tasks(bot_id,name,amount,link,ts) VALUES(?,?,?,?,?)').bind(bot.id, name, amount, link, Date.now()).run();
+    return J({ ok: true });
+  }
+  if (seg[0] === 'tasks' && seg[2] === 'delete') {
+    await DB.prepare('DELETE FROM sp_tasks WHERE id=? AND bot_id=?').bind(seg[1], bot.id).run();
+    return J({ ok: true });
+  }
+
   if (seg[0] === 'broadcast') {
     const text = String(body.text || '').trim().slice(0, 2000);
     if (!text) return J({ error: 'Write a message first.' }, 400);
@@ -166,7 +192,7 @@ async function api(req, env, ctx, url) {
     if (body.first) await DB.prepare(`INSERT INTO sp_msgs(bot_id,user_id,from_owner,text,img,ts,read_owner,seen) SELECT bot_id,user_id,1,?,0,?,1,0 FROM sp_users WHERE ${cond}`).bind(text, Date.now(), bot.id, bot.owner_id).run();
     const off = Math.max(0, Number(body.offset) || 0);
     const rows = (await DB.prepare(`SELECT user_id FROM sp_users WHERE ${cond} ORDER BY user_id LIMIT 30 OFFSET ?`).bind(bot.id, bot.owner_id, off).all()).results;
-    await Promise.all(rows.map(r => tg(bot.token, 'sendMessage', { chat_id: r.user_id, text: '<b>New Msg Received Check Now</b>', parse_mode: 'HTML' })));
+    await Promise.all(rows.map(r => tg(bot.token, 'sendMessage', { chat_id: r.user_id, text: '<b>New Messages Received From Owner Check Now ✓</b>', parse_mode: 'HTML' })));
     return J({ total, next: off + rows.length });
   }
 
@@ -214,4 +240,4 @@ async function api(req, env, ctx, url) {
 }
 
 // END OF FILE
-    
+             
