@@ -1,8 +1,0 @@
-name = "bot-support"
-main = "src/worker.js"
-compatibility_date = "2026-01-01"
-
-[[d1_databases]]
-binding = "DB"
-database_name = "support-db"
-database_id = "01bb34db-b7f6-445b-968c-85e656d99034"
