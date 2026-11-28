@@ -46,16 +46,33 @@ async function admin(req, env, url) {
 async function auth(req, env) {
   const bot = await env.DB.prepare('SELECT * FROM sp_bots WHERE id=?').bind(req.headers.get('x-bot') || '').first();
   if (!bot) return { err: J({ error: 'This bot is not registered for support.' }, 404) };
+  let uid = '', name = '', un = '';
+  // 1) Normal Telegram login data (menu button / inline button launches)
   const p = new URLSearchParams(req.headers.get('x-init-data') || '');
   const hash = p.get('hash'); p.delete('hash');
-  const str = [...p.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => `${k}=${v}`).join('\n');
-  const calc = hex(await hmac(await hmac('WebAppData', bot.token), str));
-  if (!hash || hash !== calc || Date.now() / 1000 - Number(p.get('auth_date')) > 86400)
-    return { err: J({ error: 'Please open this from the bot in Telegram.' }, 401) };
-  const u = JSON.parse(p.get('user') || '{}');
-  const uid = String(u.id), un = u.username || '';
-  const name = [u.first_name, u.last_name].filter(Boolean).join(' ') || u.username || 'User';
+  if (hash) {
+    const str = [...p.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => `${k}=${v}`).join('\n');
+    const calc = hex(await hmac(await hmac('WebAppData', bot.token), str));
+    if (hash === calc && Date.now() / 1000 - Number(p.get('auth_date')) <= 86400) {
+      const u = JSON.parse(p.get('user') || '{}');
+      uid = String(u.id); un = u.username || '';
+      name = [u.first_name, u.last_name].filter(Boolean).join(' ') || u.username || 'User';
+    }
+  }
+  // 2) Keyboard-button launch: the bot adds a signed uid to the link
+  if (!uid) {
+    const kuid = req.headers.get('x-uid') || '', ksig = req.headers.get('x-sig') || '';
+    if (env.KB_SECRET && /^\d{3,15}$/.test(kuid) && ksig && ksig === hex(await hmac(env.KB_SECRET, `${bot.id}:${kuid}`))) uid = kuid;
+  }
+  if (!uid) return { err: J({ error: 'Please open this from the bot in Telegram.' }, 401) };
   let row = await env.DB.prepare('SELECT * FROM sp_users WHERE bot_id=? AND user_id=?').bind(bot.id, uid).first();
+  if (!name && (!row || String(row.name).startsWith('User '))) {
+    try {
+      const r = await (await fetch(`https://api.telegram.org/bot${bot.token}/getChat`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chat_id: uid }) })).json();
+      if (r.ok) { un = r.result.username || ''; name = [r.result.first_name, r.result.last_name].filter(Boolean).join(' ') || un || 'User'; }
+    } catch (e) {}
+  }
+  if (!name) { name = row ? row.name : 'User'; un = row ? row.username || '' : ''; }
   if (!row) {
     row = { name, username: un, joined: Date.now(), banned: 0 };
     await env.DB.prepare('INSERT INTO sp_users(bot_id,user_id,name,username,joined) VALUES(?,?,?,?,?)').bind(bot.id, uid, name, un, row.joined).run();
@@ -84,9 +101,7 @@ async function api(req, env, ctx, url) {
     }
     if (!text && !imgId) return J({ error: 'Empty message' }, 400);
     await DB.prepare('INSERT INTO sp_msgs(bot_id,user_id,from_owner,text,img,ts,read_owner) VALUES(?,?,?,?,?,?,?)').bind(bot.id, convUid, fromOwner, text, imgId, Date.now(), fromOwner).run();
-    const label = (imgId ? '📷 Screenshot' + (text ? '\n' : '') : '') + text;
-    if (fromOwner) ctx.waitUntil(tg(bot.token, 'sendMessage', { chat_id: convUid, text: `💬 Support reply:\n\n${label}`, reply_markup: openBtn(url.origin, bot) }));
-    else ctx.waitUntil(tg(bot.token, 'sendMessage', { chat_id: bot.owner_id, text: `🆘 New support message\nFrom: ${a.name}${a.username ? ' (@' + a.username + ')' : ''}\nID: ${uid}\n\n${label}`, reply_markup: openBtn(url.origin, bot) }));
+    ctx.waitUntil(tg(bot.token, 'sendMessage', { chat_id: fromOwner ? convUid : bot.owner_id, text: '<b>New Msg Received Check Now</b>', parse_mode: 'HTML' }));
     return J({ ok: true });
   }
 
@@ -149,3 +164,4 @@ async function api(req, env, ctx, url) {
 }
 
 // END OF FILE
+  
