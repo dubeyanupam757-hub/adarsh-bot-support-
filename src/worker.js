@@ -1,7 +1,10 @@
 import { FILES, SCHEMA } from './pages.js';
 let ready = null;
 async function init(env) {
-  if (!ready) ready = env.DB.batch(SCHEMA.map(s => env.DB.prepare(s))).catch(e => { ready = null; throw e; });
+  if (!ready) ready = (async () => {
+    await env.DB.batch(SCHEMA.map(s => env.DB.prepare(s)));
+    for (const c of ['seen', 'edited']) { try { await env.DB.prepare(`ALTER TABLE sp_msgs ADD COLUMN ${c} INTEGER DEFAULT 0`).run(); } catch (e) {} }
+  })().catch(e => { ready = null; throw e; });
   await ready;
 }
 // Help / support mini app for Telegram bots. Cloudflare Worker + D1. Multi-bot: every bot has its own owner and data.
@@ -20,7 +23,8 @@ export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url), p = url.pathname;
     try {
-      if (p.startsWith('/admin/') || p.startsWith('/api/')) await init(env);
+      if (p.startsWith('/admin/') || p.startsWith('/api/') || p.startsWith('/dl/')) await init(env);
+      if (p.startsWith('/dl/')) return await download(env, p);
       if (p.startsWith('/admin/')) return await admin(req, env, url);
       if (p.startsWith('/api/')) return await api(req, env, ctx, url);
     } catch (e) { return J({ error: 'Server error' }, 500); }
@@ -29,6 +33,17 @@ export default {
     return new Response('Not found', { status: 404 });
   }
 };
+
+const imgSig = async (env, id) => hex(await hmac(env.ADMIN_KEY, 'img:' + id)).slice(0, 32);
+async function download(env, p) {
+  const [, , id, sig] = p.split('/');
+  if (!env.ADMIN_KEY || !sig || sig !== await imgSig(env, id)) return new Response('Not found', { status: 404 });
+  const r = await env.DB.prepare('SELECT data FROM sp_imgs WHERE id=?').bind(id).first();
+  const m = r && /^data:(image\/(?:jpeg|png|webp));base64,(.+)$/.exec(r.data);
+  if (!m) return new Response('Not found', { status: 404 });
+  const bin = Uint8Array.from(atob(m[2]), c => c.charCodeAt(0));
+  return new Response(bin, { headers: { 'content-type': m[1], 'content-disposition': `attachment; filename="screenshot-${id}.${m[1].split('/')[1].replace('jpeg', 'jpg')}"`, 'cache-control': 'private, max-age=3600' } });
+}
 
 async function admin(req, env, url) {
   if (!env.ADMIN_KEY || req.headers.get('x-admin-key') !== env.ADMIN_KEY) return J({ error: 'Wrong admin key' }, 401);
@@ -89,7 +104,7 @@ async function api(req, env, ctx, url) {
   const { bot, uid } = a, DB = env.DB, m = req.method;
   const seg = url.pathname.split('/').slice(2);
   const body = m === 'POST' ? await req.json().catch(() => ({})) : {};
-  const msgsOf = async (u) => (await DB.prepare('SELECT id,from_owner,text,img,ts FROM sp_msgs WHERE bot_id=? AND user_id=? ORDER BY id').bind(bot.id, u).all()).results;
+  const msgsOf = async (u) => (await DB.prepare('SELECT id,from_owner,text,img,ts,read_owner,seen,edited FROM sp_msgs WHERE bot_id=? AND user_id=? ORDER BY id').bind(bot.id, u).all()).results;
 
   // Save one message (text and/or screenshot) into a conversation.
   async function save(convUid, fromOwner) {
@@ -108,7 +123,10 @@ async function api(req, env, ctx, url) {
   if (seg[0] === 'me') return J({ role: a.owner ? 'owner' : 'user', name: a.name, username: a.username, id: uid, joined: a.joined, banned: a.banned, channel: bot.channel });
 
   if (seg[0] === 'messages') {
-    if (m === 'GET') return J({ messages: await msgsOf(uid) });
+    if (m === 'GET') {
+      await DB.prepare('UPDATE sp_msgs SET seen=1 WHERE bot_id=? AND user_id=? AND from_owner=1 AND seen=0').bind(bot.id, uid).run();
+      return J({ messages: await msgsOf(uid) });
+    }
     if (a.banned) return J({ error: 'You have been blocked from support.' }, 403);
     if (a.owner) return J({ error: 'Owner cannot send here' }, 400);
     return save(uid, 0);
@@ -116,10 +134,41 @@ async function api(req, env, ctx, url) {
   if (seg[0] === 'img') {
     const r = await DB.prepare('SELECT user_id,data FROM sp_imgs WHERE id=? AND bot_id=?').bind(seg[1], bot.id).first();
     if (!r || (!a.owner && r.user_id !== uid)) return J({ error: 'Not found' }, 404);
-    return J({ data: r.data });
+    return J({ data: r.data, url: `${url.origin}/dl/${seg[1]}/${await imgSig(env, seg[1])}` });
+  }
+
+  if (seg[0] === 'msg' && m === 'POST') {
+    const row = await DB.prepare('SELECT * FROM sp_msgs WHERE id=? AND bot_id=?').bind(seg[1], bot.id).first();
+    if (!row) return J({ error: 'Message not found.' }, 404);
+    if (seg[2] === 'edit') {
+      const t = String(body.text || '').trim().slice(0, 2000);
+      if (!t && !row.img) return J({ error: 'Message cannot be empty.' }, 400);
+      const ok = a.owner ? row.from_owner === 1 : (row.user_id === uid && row.from_owner === 0 && !row.read_owner && !a.banned);
+      if (!ok) return J({ error: a.owner ? 'You can only edit your own messages.' : 'The admin has already seen this message, so it cannot be edited.' }, 403);
+      await DB.prepare('UPDATE sp_msgs SET text=?,edited=1 WHERE id=?').bind(t, row.id).run();
+      return J({ ok: true });
+    }
+    if (seg[2] === 'delete') {
+      if (!a.owner) return J({ error: 'Owner only' }, 403);
+      await DB.prepare('DELETE FROM sp_msgs WHERE id=?').bind(row.id).run();
+      if (row.img) await DB.prepare('DELETE FROM sp_imgs WHERE id=?').bind(row.img).run();
+      return J({ ok: true });
+    }
   }
 
   if (!a.owner) return J({ error: 'Owner only' }, 403);
+
+  if (seg[0] === 'broadcast') {
+    const text = String(body.text || '').trim().slice(0, 2000);
+    if (!text) return J({ error: 'Write a message first.' }, 400);
+    const cond = 'bot_id=? AND banned=0 AND user_id<>?';
+    const total = (await DB.prepare(`SELECT COUNT(*) c FROM sp_users WHERE ${cond}`).bind(bot.id, bot.owner_id).first()).c;
+    if (body.first) await DB.prepare(`INSERT INTO sp_msgs(bot_id,user_id,from_owner,text,img,ts,read_owner,seen) SELECT bot_id,user_id,1,?,0,?,1,0 FROM sp_users WHERE ${cond}`).bind(text, Date.now(), bot.id, bot.owner_id).run();
+    const off = Math.max(0, Number(body.offset) || 0);
+    const rows = (await DB.prepare(`SELECT user_id FROM sp_users WHERE ${cond} ORDER BY user_id LIMIT 30 OFFSET ?`).bind(bot.id, bot.owner_id, off).all()).results;
+    await Promise.all(rows.map(r => tg(bot.token, 'sendMessage', { chat_id: r.user_id, text: '<b>New Msg Received Check Now</b>', parse_mode: 'HTML' })));
+    return J({ total, next: off + rows.length });
+  }
 
   if (seg[0] === 'threads' && !seg[1]) {
     const r = await DB.prepare(`SELECT u.user_id, u.name, u.username, u.banned,
@@ -140,7 +189,8 @@ async function api(req, env, ctx, url) {
 
   if (seg[0] === 'bans' && m === 'GET') {
     const r = await DB.prepare('SELECT user_id,name,username FROM sp_users WHERE bot_id=? AND banned=1 ORDER BY name').bind(bot.id).all();
-    return J({ bans: r.results });
+    const total = (await DB.prepare('SELECT COUNT(*) c FROM sp_users WHERE bot_id=? AND banned=0 AND user_id<>?').bind(bot.id, bot.owner_id).first()).c;
+    return J({ bans: r.results, total });
   }
   if (seg[0] === 'ban') {
     const id = String(body.id || '').trim();
@@ -164,4 +214,4 @@ async function api(req, env, ctx, url) {
 }
 
 // END OF FILE
-  
+    
