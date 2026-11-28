@@ -4,6 +4,7 @@ async function init(env) {
   if (!ready) ready = (async () => {
     await env.DB.batch(SCHEMA.concat([TASKS_SQL]).map(s => env.DB.prepare(s)));
     for (const [c, t] of [['seen', 'INTEGER DEFAULT 0'], ['edited', 'INTEGER DEFAULT 0'], ['rx_u', "TEXT DEFAULT ''"], ['rx_o', "TEXT DEFAULT ''"]]) { try { await env.DB.prepare(`ALTER TABLE sp_msgs ADD COLUMN ${c} ${t}`).run(); } catch (e) {} }
+    try { await env.DB.prepare('ALTER TABLE sp_bots ADD COLUMN msgs_on INTEGER DEFAULT 1').run(); } catch (e) {}
   })().catch(e => { ready = null; throw e; });
   await ready;
 }
@@ -124,14 +125,15 @@ async function api(req, env, ctx, url) {
     return J({ ok: true });
   }
 
-  if (seg[0] === 'me') return J({ role: a.owner ? 'owner' : 'user', name: a.name, username: a.username, id: uid, joined: a.joined, banned: a.banned, channel: bot.channel });
+  if (seg[0] === 'me') return J({ role: a.owner ? 'owner' : 'user', name: a.name, username: a.username, id: uid, joined: a.joined, banned: a.banned, channel: bot.channel, msgs_on: bot.msgs_on !== 0 });
 
   if (seg[0] === 'messages') {
     if (m === 'GET') {
       await DB.prepare('UPDATE sp_msgs SET seen=1 WHERE bot_id=? AND user_id=? AND from_owner=1 AND seen=0').bind(bot.id, uid).run();
-      return J({ messages: await msgsOf(uid) });
+      return J({ messages: await msgsOf(uid), on: bot.msgs_on !== 0 });
     }
     if (a.banned) return J({ error: 'You have been blocked from support.' }, 403);
+    if (bot.msgs_on === 0) return J({ error: 'Messages is not Allowed 🚫' }, 403);
     if (a.owner) return J({ error: 'Owner cannot send here' }, 400);
     return save(uid, 0);
   }
@@ -181,6 +183,11 @@ async function api(req, env, ctx, url) {
   }
   if (seg[0] === 'tasks' && seg[2] === 'delete') {
     await DB.prepare('DELETE FROM sp_tasks WHERE id=? AND bot_id=?').bind(seg[1], bot.id).run();
+    return J({ ok: true });
+  }
+
+  if (seg[0] === 'toggle') {
+    await DB.prepare('UPDATE sp_bots SET msgs_on=? WHERE id=?').bind(body.on ? 1 : 0, bot.id).run();
     return J({ ok: true });
   }
 
@@ -240,4 +247,4 @@ async function api(req, env, ctx, url) {
 }
 
 // END OF FILE
-             
+            
