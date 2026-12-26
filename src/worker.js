@@ -12,11 +12,47 @@ async function init(env) {
 const enc = new TextEncoder();
 const escH = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
 const TASKS_SQL = 'CREATE TABLE IF NOT EXISTS sp_tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT, name TEXT, amount REAL, link TEXT, ts INTEGER)';
-const J = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { 'content-type': 'application/json' } });
+const J = (o, s = 200, extra = {}) => new Response(JSON.stringify(o), { status: s, headers: { 'content-type': 'application/json', ...extra } });
 const hex = b => [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+const b64 = b => {
+  let s = '';
+  for (const x of new Uint8Array(b)) s += String.fromCharCode(x);
+  return btoa(s);
+};
+const b64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
 async function hmac(key, data) {
   const k = await crypto.subtle.importKey('raw', typeof key === 'string' ? enc.encode(key) : key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   return new Uint8Array(await crypto.subtle.sign('HMAC', k, enc.encode(data)));
+}
+
+const cookieValue = req => {
+  const cookie = req.headers.get('cookie') || '';
+  const part = cookie.split(';').map(v => v.trim()).find(v => v.startsWith('sp_admin_session='));
+  return part ? part.slice(part.indexOf('=') + 1) : '';
+};
+
+async function sessionCookie(env) {
+  const row = await env.DB.prepare('SELECT password_hash FROM sp_admin WHERE id=1').first();
+  if (!row) return '';
+  const nonce = crypto.randomUUID();
+  const data = `${Date.now()}.${nonce}`;
+  const sig = hex(await hmac(row.password_hash, data));
+  return `sp_admin_session=${encodeURIComponent(`${data}.${sig}`)}; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=604800`;
+}
+
+async function isAdmin(req, env) {
+  if (env.ADMIN_KEY && req.headers.get('x-admin-key') === env.ADMIN_KEY) return true;
+  const row = await env.DB.prepare('SELECT password_hash FROM sp_admin WHERE id=1').first();
+  if (!row) return false;
+  let decoded = '';
+  try { decoded = decodeURIComponent(cookieValue(req)); } catch (e) { return false; }
+  const parts = decoded.split('.');
+  if (parts.length !== 3) return false;
+  const [ts, nonce, sig] = parts;
+  if (!/^\d+$/.test(ts) || !nonce) return false;
+  if (Date.now() - Number(ts) > 7 * 24 * 60 * 60 * 1000) return false;
+  const expected = hex(await hmac(row.password_hash, `${ts}.${nonce}`));
+  return sig === expected;
 }
 const tg = (token, method, body) => fetch(`https://api.telegram.org/bot${token}/${method}`,
   { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).catch(() => {});
@@ -49,9 +85,60 @@ async function download(env, p) {
 }
 
 async function admin(req, env, url) {
-  if (!env.ADMIN_KEY || req.headers.get('x-admin-key') !== env.ADMIN_KEY) return J({ error: 'Wrong admin key' }, 401);
+  const path = url.pathname;
+  if (path === '/admin/status' && req.method === 'GET') {
+    const row = await env.DB.prepare('SELECT id FROM sp_admin LIMIT 1').first();
+    return J({ setup_required: !row });
+  }
+  if (path === '/admin/setup' && req.method === 'POST') {
+    const existing = await env.DB.prepare('SELECT id FROM sp_admin LIMIT 1').first();
+    if (existing) return J({ error: 'Password is already set.' }, 400);
+    const b = await req.json().catch(() => ({}));
+    const password = String(b.password || '');
+    if (password.length < 8) return J({ error: 'Password must be at least 8 characters.' }, 400);
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const base = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' }, base, 256);
+    await env.DB.prepare('INSERT INTO sp_admin(id,password_hash,salt) VALUES(1,?,?)').bind(hex(new Uint8Array(bits)), b64(salt)).run();
+    const cookie = await sessionCookie(env);
+    return J({ ok: true }, 200, cookie ? { 'set-cookie': cookie } : {});
+  }
+  if (path === '/admin/login' && req.method === 'POST') {
+    const row = await env.DB.prepare('SELECT password_hash,salt FROM sp_admin WHERE id=1').first();
+    if (!row) return J({ error: 'Set up your password first.' }, 400);
+    const b = await req.json().catch(() => ({}));
+    const password = String(b.password || '');
+    const base = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+    const salt = b64u(row.salt);
+    const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' }, base, 256);
+    if (hex(new Uint8Array(bits)) !== row.password_hash) return J({ error: 'Wrong password.' }, 401);
+    const cookie = await sessionCookie(env);
+    return J({ ok: true }, 200, cookie ? { 'set-cookie': cookie } : {});
+  }
+  if (path === '/admin/logout' && req.method === 'POST') {
+    return J({ ok: true }, 200, { 'set-cookie': 'sp_admin_session=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0' });
+  }
+  if (!(await isAdmin(req, env))) return J({ error: 'Please log in.' }, 401);
+  if (req.method === 'GET' && path === '/admin/bots') {
+    const r = await env.DB.prepare('SELECT id,owner_id,channel,msgs_on FROM sp_bots ORDER BY id').all();
+    return J({ bots: r.results });
+  }
+  if (path === '/admin/bots/delete' && req.method === 'POST') {
+    const b = await req.json().catch(() => ({}));
+    const id = String(b.id || '').trim();
+    if (!id) return J({ error: 'Bot ID is required.' }, 400);
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM sp_msgs WHERE bot_id=?').bind(id),
+      env.DB.prepare('DELETE FROM sp_imgs WHERE bot_id=?').bind(id),
+      env.DB.prepare('DELETE FROM sp_tasks WHERE bot_id=?').bind(id),
+      env.DB.prepare('DELETE FROM sp_users WHERE bot_id=?').bind(id),
+      env.DB.prepare('DELETE FROM sp_bots WHERE id=?').bind(id)
+    ]);
+    return J({ ok: true });
+  }
+  if (path !== '/admin/bots') return J({ error: 'Not found' }, 404);
+  if (req.method !== 'POST') return J({ error: 'Method not allowed.' }, 405);
   const b = await req.json().catch(() => ({}));
-  if (url.pathname !== '/admin/bots') return J({ error: 'Not found' }, 404);
   if (!b.token || !b.owner_id) return J({ error: 'Token and owner ID are required' }, 400);
   const id = String(b.token).split(':')[0];
   await env.DB.prepare(`INSERT INTO sp_bots(id,token,owner_id,channel) VALUES(?,?,?,?)
