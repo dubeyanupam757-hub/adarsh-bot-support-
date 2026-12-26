@@ -3,7 +3,7 @@ let ready = null;
 async function init(env) {
   if (!ready) ready = (async () => {
     await env.DB.batch(SCHEMA.concat([TASKS_SQL]).map(s => env.DB.prepare(s)));
-    for (const [c, t] of [['seen', 'INTEGER DEFAULT 0'], ['edited', 'INTEGER DEFAULT 0'], ['rx_u', "TEXT DEFAULT ''"], ['rx_o', "TEXT DEFAULT ''"]]) { try { await env.DB.prepare(`ALTER TABLE sp_msgs ADD COLUMN ${c} ${t}`).run(); } catch (e) {} }
+    for (const [c, t] of [['seen', 'INTEGER DEFAULT 0'], ['edited', 'INTEGER DEFAULT 0'], ['rx_u', "TEXT DEFAULT ''"], ['rx_o', "TEXT DEFAULT ''"], ['reply_to', 'INTEGER DEFAULT 0']]) { try { await env.DB.prepare(`ALTER TABLE sp_msgs ADD COLUMN ${c} ${t}`).run(); } catch (e) {} }
     try { await env.DB.prepare('ALTER TABLE sp_bots ADD COLUMN msgs_on INTEGER DEFAULT 1').run(); } catch (e) {}
   })().catch(e => { ready = null; throw e; });
   await ready;
@@ -194,25 +194,30 @@ async function api(req, env, ctx, url) {
   const { bot, uid } = a, DB = env.DB, m = req.method;
   const seg = url.pathname.split('/').slice(2);
   const body = m === 'POST' ? await req.json().catch(() => ({})) : {};
-  const msgsOf = async (u) => (await DB.prepare('SELECT id,from_owner,text,img,ts,read_owner,seen,edited,rx_u,rx_o FROM sp_msgs WHERE bot_id=? AND user_id=? ORDER BY id').bind(bot.id, u).all()).results;
+  const msgsOf = async (u) => (await DB.prepare(`SELECT m.id,m.from_owner,m.text,m.img,m.ts,m.read_owner,m.seen,m.edited,m.rx_u,m.rx_o,m.reply_to,
+    p.text AS reply_text,p.img AS reply_img,p.from_owner AS reply_from_owner
+    FROM sp_msgs m LEFT JOIN sp_msgs p ON p.id=m.reply_to AND p.bot_id=m.bot_id AND p.user_id=m.user_id
+    WHERE m.bot_id=? AND m.user_id=? ORDER BY m.id`).bind(bot.id, u).all()).results;
 
   // Save one message (text and/or screenshot) into a conversation.
   async function save(convUid, fromOwner) {
     const text = String(body.text || '').trim().slice(0, 2000);
+    const replyTo = Number(body.reply_to) || 0;
+    if (replyTo && !(await DB.prepare('SELECT id FROM sp_msgs WHERE id=? AND bot_id=? AND user_id=?').bind(replyTo, bot.id, convUid).first())) return J({ error: 'The message you are replying to no longer exists.' }, 400);
     let imgId = 0;
     if (body.img) {
       if (typeof body.img !== 'string' || body.img.length > 450000 || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+\/=]+$/.test(body.img)) return J({ error: 'Screenshot is invalid or too large.' }, 400);
       imgId = (await DB.prepare('INSERT INTO sp_imgs(bot_id,user_id,data) VALUES(?,?,?)').bind(bot.id, convUid, body.img).run()).meta.last_row_id;
     }
     if (!text && !imgId) return J({ error: 'Empty message' }, 400);
-    await DB.prepare('INSERT INTO sp_msgs(bot_id,user_id,from_owner,text,img,ts,read_owner) VALUES(?,?,?,?,?,?,?)').bind(bot.id, convUid, fromOwner, text, imgId, Date.now(), fromOwner).run();
+    await DB.prepare('INSERT INTO sp_msgs(bot_id,user_id,from_owner,text,img,ts,read_owner,reply_to) VALUES(?,?,?,?,?,?,?,?)').bind(bot.id, convUid, fromOwner, text, imgId, Date.now(), fromOwner, replyTo).run();
     ctx.waitUntil(tg(bot.token, 'sendMessage', fromOwner
       ? { chat_id: convUid, text: '<b>New Messages Received From Owner Check Now ✓</b>', parse_mode: 'HTML' }
       : { chat_id: bot.owner_id, text: `<b>New Messages Received From <a href="tg://user?id=${uid}">${escH(a.name)}</a> Check Now ✓</b>`, parse_mode: 'HTML' }));
     return J({ ok: true });
   }
 
-  if (seg[0] === 'me') return J({ role: a.owner ? 'owner' : 'user', name: a.name, username: a.username, id: uid, joined: a.joined, banned: a.banned, channel: bot.channel, msgs_on: bot.msgs_on !== 0 });
+  if (seg[0] === 'me') return J({ role: a.owner ? 'owner' : 'user', name: a.name, username: a.username, id: uid, owner_id: bot.owner_id, joined: a.joined, banned: a.banned, channel: bot.channel, msgs_on: bot.msgs_on !== 0 });
 
   if (seg[0] === 'messages') {
     if (m === 'GET') {
@@ -228,6 +233,28 @@ async function api(req, env, ctx, url) {
     const r = await DB.prepare('SELECT user_id,data FROM sp_imgs WHERE id=? AND bot_id=?').bind(seg[1], bot.id).first();
     if (!r || (!a.owner && r.user_id !== uid)) return J({ error: 'Not found' }, 404);
     return J({ data: r.data, url: `${url.origin}/dl/${seg[1]}/${await imgSig(env, seg[1])}` });
+  }
+  if (seg[0] === 'avatar' && m === 'GET') {
+    const target = String(seg[1] || '');
+    if (!/^\d{3,15}$/.test(target)) return J({ error: 'Profile not found.' }, 404);
+    if (!a.owner && target !== uid && target !== bot.owner_id) return J({ error: 'Not allowed.' }, 403);
+    if (a.owner && target !== bot.owner_id && !(await DB.prepare('SELECT user_id FROM sp_users WHERE bot_id=? AND user_id=?').bind(bot.id, target).first())) return J({ error: 'Profile not found.' }, 404);
+    try {
+      const photosRes = await fetch(`https://api.telegram.org/bot${bot.token}/getUserProfilePhotos?user_id=${target}&limit=1`);
+      const photos = await photosRes.json();
+      const sizes = photos.ok && photos.result.photos && photos.result.photos[0];
+      if (!sizes || !sizes.length) return J({ data: '' });
+      const photo = sizes.reduce((best, item) => item.width * item.height > best.width * best.height ? item : best);
+      const fileRes = await fetch(`https://api.telegram.org/bot${bot.token}/getFile?file_id=${encodeURIComponent(photo.file_id)}`, { method: 'POST' });
+      const file = await fileRes.json();
+      if (!file.ok || !file.result.file_path) return J({ data: '' });
+      const imageRes = await fetch(`https://api.telegram.org/file/bot${bot.token}/${file.result.file_path}`);
+      if (!imageRes.ok) return J({ data: '' });
+      const bytes = new Uint8Array(await imageRes.arrayBuffer());
+      let binary = '';
+      for (const byte of bytes) binary += String.fromCharCode(byte);
+      return J({ data: `data:image/jpeg;base64,${btoa(binary)}` });
+    } catch (e) { return J({ data: '' }); }
   }
 
   if (seg[0] === 'tasks' && m === 'GET') return J({ tasks: (await DB.prepare('SELECT id,name,amount,link FROM sp_tasks WHERE bot_id=? ORDER BY id DESC').bind(bot.id).all()).results });
