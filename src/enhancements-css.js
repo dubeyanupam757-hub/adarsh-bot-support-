@@ -30,4 +30,27 @@ export default String.raw`
 .photo-composer img{width:52px;height:52px;flex:none;object-fit:cover;border-radius:8px}
 .photo-composer span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .photo-composer button{width:34px;height:34px;border:0;border-radius:50%;background:var(--theirs);color:var(--ink);font-size:23px}
+.telegram-home{padding:16px 10px}
+.telegram-home h1{padding:0 6px}
+.telegram-home>.sub{padding:0 6px}
+.telegram-thread{gap:12px;margin:0;padding:12px 8px;border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent;cursor:pointer}
+.telegram-thread .telegram-avatar{width:54px;height:54px;font-size:20px}
+.telegram-thread .t b{font-size:15px}
+.telegram-thread .t span{font-size:13px}
+.telegram-thread-meta{display:flex;flex-direction:column;align-items:flex-end;gap:6px;flex:none;color:var(--mute);font-size:11px}
+.telegram-unread{min-width:20px;padding:2px 6px;border-radius:12px;background:var(--pri);color:var(--onpri);font-size:11px;font-weight:800;text-align:center}
+.me-card .telegram-avatar{width:56px;height:56px;background-position:center;background-size:cover}
+.profile-edit-form{margin-top:10px;padding:14px;border:1px solid var(--line);border-radius:16px;background:var(--card)}
+.profile-edit-form[hidden]{display:none}
+.profile-edit-form label{margin:12px 0 6px}
+.profile-edit-form .field{display:block}
+.profile-edit-form .btn{margin-top:12px}
+.profile-edit-status{min-height:18px;margin-top:8px;color:var(--ok);font-size:13px}
+.profile-edit-status.error{color:var(--bad)}
+.avatar-lightbox{position:fixed;inset:0;z-index:120;display:grid;place-items:center;padding:24px;background:rgba(0,0,0,.92)}
+.avatar-lightbox img{max-width:100%;max-height:100%;object-fit:contain;border-radius:8px}
+.avatar-lightbox-close{position:absolute;top:calc(12px + env(safe-area-inset-top,0px));right:12px;width:42px;height:42px;border:0;border-radius:50%;background:rgba(255,255,255,.9);color:#14213d;font-size:28px;line-height:1}
+.telegram-chat-topbar{display:flex;align-items:center;gap:8px;flex:none;min-height:58px;border-bottom:1px solid var(--line)}
+.telegram-chat-topbar .back{display:grid;place-items:center;width:42px;height:42px;flex:none;padding:0;border:0;border-radius:50%;background:var(--card);box-shadow:0 1px 5px #0002;color:var(--pri);font-size:28px;font-weight:500;line-height:1}
+.telegram-chat-topbar .chat-profile-trigger{width:auto;flex:1;min-width:0;margin:0;padding:4px;border-radius:12px;background:transparent}
 `;

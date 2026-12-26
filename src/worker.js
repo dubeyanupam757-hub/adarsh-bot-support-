@@ -4,6 +4,7 @@ async function init(env) {
   if (!ready) ready = (async () => {
     await env.DB.batch(SCHEMA.concat([TASKS_SQL]).map(s => env.DB.prepare(s)));
     for (const [c, t] of [['seen', 'INTEGER DEFAULT 0'], ['edited', 'INTEGER DEFAULT 0'], ['rx_u', "TEXT DEFAULT ''"], ['rx_o', "TEXT DEFAULT ''"], ['reply_to', 'INTEGER DEFAULT 0']]) { try { await env.DB.prepare(`ALTER TABLE sp_msgs ADD COLUMN ${c} ${t}`).run(); } catch (e) {} }
+    for (const c of ['display_name', 'display_username']) { try { await env.DB.prepare(`ALTER TABLE sp_users ADD COLUMN ${c} TEXT`).run(); } catch (e) {} }
     try { await env.DB.prepare('ALTER TABLE sp_bots ADD COLUMN msgs_on INTEGER DEFAULT 1').run(); } catch (e) {}
   })().catch(e => { ready = null; throw e; });
   await ready;
@@ -185,7 +186,11 @@ async function auth(req, env) {
     if (row.joined == null) row.joined = Date.now();
     await env.DB.prepare('UPDATE sp_users SET name=?,username=?,joined=? WHERE bot_id=? AND user_id=?').bind(name, un, row.joined, bot.id, uid).run();
   }
-  return { bot, uid, name, username: un, joined: row.joined, banned: !!row.banned, owner: uid === bot.owner_id };
+  return {
+    bot, uid, name: row.display_name == null ? name : row.display_name,
+    username: row.display_username == null ? un : row.display_username,
+    joined: row.joined, banned: !!row.banned, owner: uid === bot.owner_id
+  };
 }
 
 async function api(req, env, ctx, url) {
@@ -218,6 +223,16 @@ async function api(req, env, ctx, url) {
   }
 
   if (seg[0] === 'me') return J({ role: a.owner ? 'owner' : 'user', name: a.name, username: a.username, id: uid, owner_id: bot.owner_id, joined: a.joined, banned: a.banned, channel: bot.channel, msgs_on: bot.msgs_on !== 0 });
+
+  if (seg[0] === 'profile' && m === 'POST') {
+    if (a.owner) return J({ error: 'The owner profile cannot be edited here.' }, 403);
+    const name = String(body.name || '').trim();
+    const username = String(body.username || '').trim().replace(/^@/, '');
+    if (!name || name.length > 64) return J({ error: 'Name must be between 1 and 64 characters.' }, 400);
+    if (username.length > 32 || !/^[A-Za-z0-9_]*$/.test(username)) return J({ error: 'Username can contain only letters, numbers, and underscores (up to 32 characters).' }, 400);
+    await DB.prepare('UPDATE sp_users SET display_name=?,display_username=? WHERE bot_id=? AND user_id=?').bind(name, username, bot.id, uid).run();
+    return J({ name, username });
+  }
 
   if (seg[0] === 'messages') {
     if (m === 'GET') {
@@ -318,24 +333,26 @@ async function api(req, env, ctx, url) {
   }
 
   if (seg[0] === 'threads' && !seg[1]) {
-    const r = await DB.prepare(`SELECT u.user_id, u.name, u.username, u.banned,
+    const r = await DB.prepare(`SELECT u.user_id, COALESCE(u.display_name,u.name) AS name,
+      COALESCE(u.display_username,u.username) AS username, u.banned,
       (SELECT text FROM sp_msgs x WHERE x.bot_id=u.bot_id AND x.user_id=u.user_id ORDER BY id DESC LIMIT 1) AS last,
       (SELECT img FROM sp_msgs x WHERE x.bot_id=u.bot_id AND x.user_id=u.user_id ORDER BY id DESC LIMIT 1) AS last_img,
+      (SELECT ts FROM sp_msgs x WHERE x.bot_id=u.bot_id AND x.user_id=u.user_id ORDER BY id DESC LIMIT 1) AS last_ts,
       (SELECT from_owner FROM sp_msgs x WHERE x.bot_id=u.bot_id AND x.user_id=u.user_id ORDER BY id DESC LIMIT 1) AS last_from_owner,
       (SELECT COUNT(*) FROM sp_msgs x WHERE x.bot_id=u.bot_id AND x.user_id=u.user_id AND x.from_owner=0 AND x.read_owner=0) AS unread,
       (SELECT MAX(id) FROM sp_msgs x WHERE x.bot_id=u.bot_id AND x.user_id=u.user_id) AS lastid
-      FROM sp_users u WHERE u.bot_id=? AND lastid IS NOT NULL ORDER BY lastid DESC`).bind(bot.id).all();
+      FROM sp_users u WHERE u.bot_id=? AND u.user_id<>? ORDER BY lastid DESC, u.joined DESC`).bind(bot.id, bot.owner_id).all();
     return J({ threads: r.results });
   }
   if (seg[0] === 'threads' && seg[1] && !seg[2]) {
     await DB.prepare('UPDATE sp_msgs SET read_owner=1 WHERE bot_id=? AND user_id=? AND from_owner=0 AND read_owner=0').bind(bot.id, seg[1]).run();
-    const u = await DB.prepare('SELECT user_id,name,username,joined,banned FROM sp_users WHERE bot_id=? AND user_id=?').bind(bot.id, seg[1]).first();
+    const u = await DB.prepare('SELECT user_id,COALESCE(display_name,name) AS name,COALESCE(display_username,username) AS username,joined,banned FROM sp_users WHERE bot_id=? AND user_id=?').bind(bot.id, seg[1]).first();
     return J({ user: u || { user_id: seg[1], name: 'User', username: '', joined: null, banned: 0 }, messages: await msgsOf(seg[1]) });
   }
   if (seg[0] === 'threads' && seg[2] === 'reply') return save(seg[1], 1);
 
   if (seg[0] === 'bans' && m === 'GET') {
-    const r = await DB.prepare('SELECT user_id,name,username FROM sp_users WHERE bot_id=? AND banned=1 ORDER BY name').bind(bot.id).all();
+    const r = await DB.prepare('SELECT user_id,COALESCE(display_name,name) AS name,COALESCE(display_username,username) AS username FROM sp_users WHERE bot_id=? AND banned=1 ORDER BY COALESCE(display_name,name)').bind(bot.id).all();
     const total = (await DB.prepare('SELECT COUNT(*) c FROM sp_users WHERE bot_id=? AND banned=0 AND user_id<>?').bind(bot.id, bot.owner_id).first()).c;
     return J({ bans: r.results, total });
   }

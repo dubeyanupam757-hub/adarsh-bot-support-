@@ -62,6 +62,29 @@ function showProfile(id) {
   document.body.appendChild(overlay);
   hydrateAvatars(overlay);
 }
+async function showAvatarPhoto(id) {
+  try {
+    const source = await avatarData(String(id));
+    if (!source) { showProfile(id); return; }
+    const overlay = document.createElement('div');
+    overlay.className = 'avatar-lightbox';
+    const image = document.createElement('img');
+    image.src = source;
+    image.alt = 'Profile photo';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'avatar-lightbox-close';
+    close.textContent = '×';
+    close.setAttribute('aria-label', 'Close photo');
+    const dismiss = () => overlay.remove();
+    close.onclick = dismiss;
+    overlay.onclick = event => { if (event.target === overlay) dismiss(); };
+    overlay.append(image, close);
+    document.body.appendChild(overlay);
+  } catch (error) {
+    alert(error.message);
+  }
+}
 async function hydrateAvatars(root) {
   root.querySelectorAll('[data-avatar]').forEach(async image => {
     const id = image.dataset.avatar;
@@ -73,6 +96,150 @@ async function hydrateAvatars(root) {
       else image.classList.add('no-photo');
     } catch (error) { image.classList.add('no-photo'); }
   });
+}
+function decorateThreads() {
+  if (!S.me || S.me.role !== 'owner' || S.open) return;
+  const main = document.getElementById('main');
+  const rows = main.querySelectorAll('.row[data-u]');
+  if (!rows.length) return;
+  main.classList.add('telegram-home');
+  const title = main.querySelector('h1');
+  const subtitle = main.querySelector('.sub');
+  const threads = new Map(S.threads.map(thread => [String(thread.user_id), thread]));
+  if (title) title.textContent = 'Chats';
+  if (subtitle) subtitle.textContent = 'All users who have opened your bot appear here.';
+  rows.forEach(row => {
+    row.classList.add('telegram-thread');
+    const thread = threads.get(row.dataset.u);
+    const avatar = row.querySelector('.av');
+    if (avatar) {
+      avatar.classList.add('telegram-avatar');
+      if (!avatar.dataset.avatarLoaded) {
+        avatar.dataset.avatarLoaded = '1';
+        avatar.dataset.avatar = row.dataset.u;
+      }
+    }
+    const preview = row.querySelector('.t span');
+    if (preview && !preview.textContent.trim()) preview.textContent = 'No messages yet';
+    const oldDot = row.querySelector('.dot');
+    let meta = row.querySelector('.telegram-thread-meta');
+    if (!meta) {
+      meta = document.createElement('div');
+      meta.className = 'telegram-thread-meta';
+      row.appendChild(meta);
+    }
+    if (oldDot) oldDot.remove();
+    if (thread && thread.last_ts) {
+      let time = meta.querySelector('.telegram-time');
+      if (!time) {
+        time = document.createElement('span');
+        time.className = 'telegram-time';
+        meta.appendChild(time);
+      }
+      time.textContent = tm(thread.last_ts);
+    }
+    if (thread && thread.unread) {
+      let unread = meta.querySelector('.telegram-unread');
+      if (!unread) {
+        unread = document.createElement('span');
+        unread.className = 'telegram-unread';
+        meta.appendChild(unread);
+      }
+      unread.textContent = thread.unread;
+    }
+  });
+  hydrateAvatars(main);
+}
+function decorateHome() {
+  if (!S.me || S.me.role !== 'user' || S.tab === 'support') return;
+  const home = document.querySelector('#main .home');
+  const card = home && home.querySelector('.me-card');
+  if (!card) return;
+  const avatar = card.querySelector('.av');
+  if (avatar && !avatar.dataset.avatarLoaded) {
+    avatar.classList.add('telegram-avatar');
+    avatar.dataset.avatarLoaded = '1';
+    avatar.dataset.avatar = S.me.id;
+  }
+  if (home.querySelector('.profile-edit-form')) return;
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'btn profile-edit-toggle';
+  toggle.textContent = 'Edit profile';
+  const form = document.createElement('form');
+  form.className = 'profile-edit-form';
+  form.hidden = true;
+  const nameLabel = document.createElement('label');
+  nameLabel.htmlFor = 'profile-name-input';
+  nameLabel.textContent = 'Name';
+  const nameInput = document.createElement('input');
+  nameInput.id = nameLabel.htmlFor;
+  nameInput.className = 'field';
+  nameInput.maxLength = 64;
+  nameInput.required = true;
+  nameInput.value = S.me.name || '';
+  const usernameLabel = document.createElement('label');
+  usernameLabel.htmlFor = 'profile-username-input';
+  usernameLabel.textContent = 'Username (without @)';
+  const usernameInput = document.createElement('input');
+  usernameInput.id = usernameLabel.htmlFor;
+  usernameInput.className = 'field';
+  usernameInput.maxLength = 32;
+  usernameInput.autocomplete = 'off';
+  usernameInput.value = S.me.username || '';
+  const save = document.createElement('button');
+  save.type = 'submit';
+  save.className = 'btn';
+  save.textContent = 'Save profile';
+  const status = document.createElement('div');
+  status.className = 'profile-edit-status';
+  status.setAttribute('role', 'status');
+  form.append(nameLabel, nameInput, usernameLabel, usernameInput, save, status);
+  toggle.onclick = () => {
+    form.hidden = !form.hidden;
+    toggle.textContent = form.hidden ? 'Edit profile' : 'Cancel';
+    if (!form.hidden) nameInput.focus();
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    save.disabled = true;
+    status.textContent = 'Saving…';
+    status.classList.remove('error');
+    try {
+      const profile = await api('/profile', 'POST', { name: nameInput.value, username: usernameInput.value });
+      S.me.name = profile.name;
+      S.me.username = profile.username;
+      nameInput.value = profile.name;
+      usernameInput.value = profile.username;
+      const name = card.querySelector('.av + div b');
+      const handle = card.querySelector('.av + div div');
+      if (name) name.textContent = profile.name;
+      if (handle) handle.textContent = profile.username ? '@' + profile.username : 'No username';
+      if (avatar) {
+        avatar.dataset.initial = profile.name.charAt(0).toUpperCase();
+        if (!avatar.classList.contains('has-photo')) avatar.textContent = avatar.dataset.initial;
+      }
+      const usernameLabelInDetails = [...home.querySelectorAll('.kv span')].find(item => item.textContent === 'Username');
+      if (usernameLabelInDetails && usernameLabelInDetails.nextElementSibling) {
+        usernameLabelInDetails.nextElementSibling.textContent = profile.username ? '@' + profile.username : '-';
+      }
+      status.textContent = 'Profile updated.';
+    } catch (error) {
+      status.textContent = error.message;
+      status.classList.add('error');
+    } finally {
+      save.disabled = false;
+    }
+  };
+  home.insertBefore(toggle, card.nextSibling);
+  home.insertBefore(form, toggle.nextSibling);
+  hydrateAvatars(home);
+}
+function decorateUserNav() {
+  if (!S.me || S.me.role !== 'user') return;
+  const button = document.querySelector('nav [data-t="support"]');
+  const label = button && [...button.childNodes].find(node => node.nodeType === 3);
+  if (label) label.textContent = 'Message';
 }
 function setReply(id) {
   const message = S.msgs.find(item => String(item.id) === String(id));
@@ -160,7 +327,17 @@ function decorateChat() {
   }
   header.appendChild(label);
   header.onclick = () => showProfile(S.me.role === 'user' ? S.me.owner_id : S.open);
-  chat.insertBefore(header, title || subtitle || chat.firstChild);
+  if (back) {
+    const topbar = document.createElement('div');
+    topbar.className = 'telegram-chat-topbar';
+    back.textContent = '←';
+    back.setAttribute('aria-label', 'Back to chats');
+    back.classList.add('telegram-back');
+    topbar.append(back, header);
+    chat.insertBefore(topbar, chat.firstChild);
+  } else {
+    chat.insertBefore(header, title || subtitle || chat.firstChild);
+  }
   if (title) title.hidden = true;
   if (subtitle) subtitle.hidden = true;
   if (back) header.classList.add('has-back');
@@ -241,17 +418,21 @@ document.addEventListener('click', async event => {
     } catch (error) { alert(error.message); send.disabled = false; }
     return;
   }
-  const name = event.target.closest && event.target.closest('.row .t b');
-  if (name && event.target.closest('.row[data-u]')) {
-    event.preventDefault();
+  const avatar = event.target.closest && event.target.closest('.row[data-u] .av');
+  if (avatar) { event.stopPropagation(); showAvatarPhoto(avatar.closest('.row[data-u]').dataset.u); return; }
+  const chatAvatar = event.target.closest && event.target.closest('.chat-profile-trigger .chat-avatar');
+  if (chatAvatar) {
     event.stopPropagation();
-    showProfile(event.target.closest('.row[data-u]').dataset.u);
+    showAvatarPhoto(S.me.role === 'user' ? S.me.owner_id : S.open);
     return;
   }
-  const avatar = event.target.closest && event.target.closest('.row[data-u] .av');
-  if (avatar) { event.stopPropagation(); showProfile(avatar.closest('.row[data-u]').dataset.u); return; }
+  if (event.target.closest && event.target.closest('.me-card .av')) {
+    event.stopPropagation();
+    showAvatarPhoto(S.me.id);
+    return;
+  }
   if (event.target.closest && event.target.closest('.owner-message-tag')) { event.stopPropagation(); showProfile(S.me.owner_id); return; }
-  if (event.target.closest && event.target.closest('.me-card')) { showProfile(S.me.id); return; }
+  if (event.target.closest && event.target.closest('.me-card') && !event.target.closest('button')) { showProfile(S.me.id); return; }
   const bubble = event.target.closest && event.target.closest('.b[data-id]');
   if (bubble && !event.target.closest('a, img, .reply-quote')) window.menu(bubble.dataset.id);
 }, true);
@@ -287,9 +468,19 @@ document.addEventListener('touchend', event => {
 const observer = new MutationObserver(() => {
   decorateChat();
   decorateMessages();
+  decorateThreads();
+  decorateHome();
+  decorateUserNav();
   hydrateAvatars(document);
 });
 observer.observe(document.getElementById('main'), { childList: true, subtree: true });
+setInterval(() => {
+  if (!S.me || S.me.role !== 'owner' || !S.open || !S.info) return;
+  const name = document.querySelector('.chat-profile-label strong');
+  const subtitle = document.querySelector('.chat-profile-label small');
+  if (name && name.textContent !== (S.info.name || 'User')) name.textContent = S.info.name || 'User';
+  if (subtitle) subtitle.textContent = S.info.username ? '@' + S.info.username : 'ID ' + (S.info.user_id || S.open);
+}, 1000);
 setInterval(async () => {
   if (!S.me || S.me.role !== 'user' || S.tab !== 'support' || document.hidden) return;
   try {
